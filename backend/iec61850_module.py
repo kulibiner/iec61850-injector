@@ -1,8 +1,15 @@
 import sys
+import re
 from contextlib import contextmanager
 import pyiec61850.pyiec61850 as iec61850
 from pyiec61850.mms.utils import LinkedListGuard, safe_linked_list_to_list
 
+HEALTHY_STATUS_MAP = {
+    "Healthy",
+    "Logical Ref Not Valid",
+    "Directory Not Valid",
+    "Unknown Data Type",
+}
 
 def _err(result) -> int:
     if isinstance(result, (tuple, list)):
@@ -69,7 +76,7 @@ class IEDViewer:
 
         self.host, self.port = host, port
 
-        print("Reading IED Parameter...")
+        print("Reading IED Directory...")
 
         with self._connect() as con:
             logicalDevice_list, err = iec61850.IedConnection_getLogicalDeviceList(con)
@@ -89,12 +96,14 @@ class IEDViewer:
                 with LinkedListGuard(logicalNode_list) as guard:
                     self.lnMatrix[ld] = safe_linked_list_to_list(guard.list)
 
+        print("All directory are discovered!")
+
     def getLogical(self):
         for i, ld in enumerate(self.logicalDevice):
-            print(f"{i}.  {ld}")
+            print(f"{i}. {ld}")
 
             for j, ln in enumerate(self.lnMatrix[ld]):
-                print(f"  {i}.{j}  {ln}")
+                print(f"    {i}.{j}  {ln}")
 
 
     def _private_read(self, con, ld:str, ln:str, data_object:str):
@@ -102,7 +111,50 @@ class IEDViewer:
         Read parameter from IED. FOR PRIVATE USE ONLY !
         """
         fullPathRef = f"{ld}/{ln}.{data_object}"
-        name = data_object.rsplit(".", 1)
+        parent_ref, name = fullPathRef.rsplit(".", 1) 
+
+        # Getting data directory
+        lst, err = iec61850.IedConnection_getDataDirectoryFC(con, parent_ref)
+
+        print(f"{fullPathRef}")
+
+        if err != iec61850.IED_ERROR_OK:
+            raise RuntimeError(f"Failed to get data directory from IED. {err}")
+
+        fc = None
+
+        with LinkedListGuard(lst) as guard:
+            for entry in guard:
+                m = re.fullmatch(r"(.+)\[(\w+)\]", entry)
+                if m and m.group(1) == name:
+                    fc = getattr(iec61850, f"IEC61850_FC_{m.group(2)}")
+
+        # exracting raw value from IED
+        mms, err = iec61850.IedConnection_readObject(con, fullPathRef, fc)
+
+        if err != iec61850.IED_ERROR_OK:
+            raise RuntimeError(f"Failed to read parameter from IED. {err}")
+
+        # Returning value with valid data type
+        try:
+            dataType = iec61850.MmsValue_getType(mms)
+
+            if dataType == iec61850.MMS_BOOLEAN:
+                return iec61850.MmsValue_getBoolean(mms)
+            elif dataType == iec61850.MMS_FLOAT:
+                return iec61850.MmsValue_toFloat(mms)
+            elif dataType == iec61850.MMS_INTEGER:
+                return iec61850.MmsValue_toInt64(mms)
+            elif dataType == iec61850.MMS_UNSIGNED:
+                return iec61850.MmsValue_toUint32(mms)
+            elif dataType == iec61850.MMS_STRING:
+                return iec61850.MmsValue_toString(mms)
+
+            # Return None if MMS not valid
+            return None
+        
+        finally:
+            iec61850.MmsValue_delete(mms)
 
         
 
@@ -115,41 +167,48 @@ class IEDViewer:
             data_object = Full data object from IED
         """
 
-        # Numeric mode logical Path
         if isinstance(logical_ref, float):
-            # LogicalPath [0] = Logical Device, LogicalPath[1] = Logical Node
-            logicalPath = logical_ref.split(".")
+            # Converting float to string
+            logicalPath = str(logical_ref).split(".")
 
-            # Length validation
-            if len(logicalPath) != 2:
-                raise RuntimeError(f"Numeric logical path is not valid!. length: {len(logicalPath)}")
+            ##### Numeric Mode Logical
+            # # Converting member to int
+            # for i in range(len(logicalPath)):
+            #     logicalPath[i] = int(logicalPath[i])
 
-            # Logical Device length validation
-            if logicalPath[0] > len(self.logicalDevice) - 1:
-                raise RuntimeError(f"Logical Device exceed actual value")
+            # if logicalPath[0] > len(self.logicalDevice) - 1:
+            #     raise RuntimeError(f"Logical Device value exceeds the limit")
 
-            # Logical Node length validation
-            if logicalPath[1] > len(self.lnMatrix[logicalPath[0]]) - 1:
-                raise RuntimeError("Logical Node exceed actual value")
+            # lnKeyName = self.logicalDevice[logicalPath[0]]
 
-            self._private_read(logicalPath[0], logicalPath[1], data_object)
+            # if logicalPath[1] > len(self.lnMatrix[lnKeyName]) - 1:
+            #     raise RuntimeError(f"Logical Node value exceeds the limit")
 
-        # String mode logical Path
+            # Getting key name
+            ld = self.logicalDevice[logicalPath[0]]
+            ln = self.lnMatrix[ld][logicalPath[1]]
+            
+            with self._connect() as con:
+                return self._private_read(con, ld, ln, data_object)
+
         elif isinstance(logical_ref, str):
             logicalPath = logical_ref.split("/")
 
-            # Length Validation
             if len(logicalPath) != 2:
-                raise RuntimeError(f"String Logical path not valid")
+                status = 0
 
-            self._private_read(logicalPath[0], logicalPath[1], data_object)
-
-            
+            with self._connect() as con:
+                val = self._private_read(con, logicalPath[0], logicalPath[1], data_object)
+                return val
 
 ###############################################################
 if __name__ == "__main__":
     ied = IEDViewer()
 
-    ied.init("127.0.2123.1", 102)
+    ied.init("127.0.0.1", 102)
 
-    ied.getLogical()
+    # ied.getLogical()
+    
+    val = ied.single_read("B1Q32FN4Measurements/PriFouMMXU1", "PPV.phsAB.cVal.mag.f")
+
+    print(val)
